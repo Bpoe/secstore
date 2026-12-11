@@ -67,12 +67,15 @@ func TestRuntimeIntegration(t *testing.T) {
 	t.Run("noswap-lifecycle", func(t *testing.T) {
 		s := testStore(t)
 		s.prepareRuntime = ensureRuntime
+		s.checkRuntime = checkRuntimeMount
 		t.Cleanup(func() {
 			if err := syscall.Unmount(s.runDir, 0); err != nil {
 				t.Errorf("unmount runtime: %v", err)
 			}
 		})
-		execute(t, s, "init", "", nil)
+		execute(t, s, "add", "app/key", []byte("synthetic mount test"))
+		assertMissing(t, s.runDir)
+		execute(t, s, "hydrate", "", nil)
 		mounts, err := readMounts()
 		if err != nil {
 			t.Fatal(err)
@@ -89,14 +92,58 @@ func TestRuntimeIntegration(t *testing.T) {
 				t.Fatalf("missing mount option %s", option)
 			}
 		}
-		execute(t, s, "add", "app/key", []byte("synthetic mount test"))
-		execute(t, s, "hydrate", "", nil)
 		if string(readFile(t, filepath.Join(s.runDir, "app", "key"))) != "synthetic mount test" {
 			t.Fatal("real tmpfs hydration failed")
 		}
 		execute(t, s, "hydrate", "", nil)
 		execute(t, s, "remove", "app/key", nil)
 	})
+	t.Run("empty-vault-and-existing-runtime", func(t *testing.T) {
+		s := testStore(t)
+		s.prepareRuntime = ensureRuntime
+		s.checkRuntime = checkRuntimeMount
+		execute(t, s, "add", "app/key", []byte("synthetic stale secret"))
+		execute(t, s, "hydrate", "", nil)
+		t.Cleanup(func() {
+			if err := syscall.Unmount(s.runDir, 0); err != nil {
+				t.Errorf("unmount runtime: %v", err)
+			}
+		})
+		if err := os.RemoveAll(s.vaultDir); err != nil {
+			t.Fatal(err)
+		}
+		execute(t, s, "hydrate", "", nil)
+		assertMissing(t, filepath.Join(s.runDir, "app"))
+		assertMissing(t, s.vaultDir)
+		if err := os.WriteFile(filepath.Join(s.runDir, "orphan"), []byte("synthetic"), 0400); err != nil {
+			t.Fatal(err)
+		}
+		execute(t, s, "remove", "orphan", nil)
+		assertMissing(t, filepath.Join(s.runDir, "orphan"))
+		assertMissing(t, s.vaultDir)
+	})
+	t.Run("unmounted-runtime", func(t *testing.T) {
+		s := testStore(t)
+		s.checkRuntime = checkRuntimeMount
+		if err := os.Mkdir(s.runDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		execute(t, s, "hydrate", "", nil)
+		execute(t, s, "remove", "key", nil)
+		file := filepath.Join(s.runDir, "key")
+		if err := os.WriteFile(file, []byte("synthetic"), 0400); err != nil {
+			t.Fatal(err)
+		}
+		for _, command := range []string{"remove", "hydrate"} {
+			if err := s.execute(command, "key", nil); err == nil {
+				t.Fatalf("%s accepted an unsafe runtime filesystem", command)
+			}
+		}
+		if string(readFile(t, file)) != "synthetic" {
+			t.Fatal("unprotected runtime file was changed")
+		}
+	})
+
 	t.Run("swappable-mount-rejected", func(t *testing.T) {
 		s := testStore(t)
 		if err := os.MkdirAll(s.runDir, 0700); err != nil {
@@ -117,7 +164,9 @@ func TestRuntimeIntegration(t *testing.T) {
 	t.Run("nested-mount-rejected", func(t *testing.T) {
 		s := testStore(t)
 		s.prepareRuntime = ensureRuntime
-		execute(t, s, "init", "", nil)
+		s.checkRuntime = checkRuntimeMount
+		execute(t, s, "add", "key", []byte("old"))
+		execute(t, s, "hydrate", "", nil)
 		t.Cleanup(func() {
 			if err := syscall.Unmount(s.runDir, 0); err != nil {
 				t.Errorf("unmount runtime: %v", err)
@@ -143,7 +192,7 @@ func TestRuntimeIntegration(t *testing.T) {
 		s := testStore(t)
 		s.runSize = "1M"
 		s.prepareRuntime = ensureRuntime
-		execute(t, s, "init", "", nil)
+		s.checkRuntime = checkRuntimeMount
 		t.Cleanup(func() {
 			if err := syscall.Unmount(s.runDir, 0); err != nil {
 				t.Errorf("unmount runtime: %v", err)
@@ -169,18 +218,20 @@ func TestRuntimeIntegration(t *testing.T) {
 		t.Setenv("SECSTORE_RUN_DIR", s.runDir)
 		t.Setenv("SECSTORE_RUN_SIZE", s.runSize)
 		t.Setenv("SECSTORE_FILE_MODE", "0444")
-		if err := Run([]string{"init"}, nil, io.Discard); err != nil {
+		if err := Run([]string{"hydrate"}, nil, io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
+		assertMissing(t, s.vaultDir)
+		assertMissing(t, s.runDir)
 		t.Cleanup(func() {
 			if err := syscall.Unmount(s.runDir, 0); err != nil {
 				t.Errorf("unmount runtime: %v", err)
 			}
 		})
-		if err := Run([]string{"add", "--name", "cli/key"}, strings.NewReader("synthetic"), io.Discard); err != nil {
+		if err := Run([]string{"add", "--name", "cli/key"}, strings.NewReader("synthetic"), io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
-		if err := Run([]string{"hydrate"}, nil, io.Discard); err != nil {
+		if err := Run([]string{"hydrate"}, nil, io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
 		path := filepath.Join(s.runDir, "cli", "key")
@@ -188,7 +239,7 @@ func TestRuntimeIntegration(t *testing.T) {
 		if string(readFile(t, path)) != "synthetic" {
 			t.Fatal("CLI hydration failed")
 		}
-		if err := Run([]string{"remove", "--name", "cli/key"}, nil, io.Discard); err != nil {
+		if err := Run([]string{"remove", "--name", "cli/key"}, nil, io.Discard, io.Discard); err != nil {
 			t.Fatal(err)
 		}
 		assertMissing(t, path)

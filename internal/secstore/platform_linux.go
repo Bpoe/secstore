@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func requireRoot() error {
@@ -32,29 +34,104 @@ func secureFile(f *os.File, mode os.FileMode) error {
 	return f.Chmod(mode)
 }
 
+// os.Root confines traversal but can follow symlinks inside the root.
+func openNoFollow(dir *os.File, name string, flags int) (*os.File, error) {
+	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name)), nil
+}
+
+func openRegular(root *os.Root, path string) (*os.File, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	// Resolve each parent with a single no-follow open. A removed directory
+	// remains pinned to its fd, and a replacement can be opened safely as well.
+	for _, part := range strings.Split(filepath.Dir(path), string(filepath.Separator)) {
+		if part == "." {
+			continue
+		}
+		dir, err = openNoFollow(dir, part, os.O_RDONLY|unix.O_DIRECTORY)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		info, err := dir.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if err := validateDirectory(info, false); err != nil {
+			return nil, fmt.Errorf("%s: %w", dir.Name(), err)
+		}
+	}
+	name := filepath.Base(path)
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return nil, &os.PathError{Op: "fstatat", Path: path, Err: err}
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, fmt.Errorf("not a regular file (symlinks are not allowed): %s", path)
+	}
+	f, err := openNoFollow(dir, name, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	// The name may now refer to a replacement. Validate the opened file.
+	info, err := f.Stat()
+	if err == nil {
+		err = validateRegular(info, path)
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
 func acquireLock(vault *os.Root, timeout time.Duration) (*os.File, error) {
 	if err := regularFile(vault, ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	f, err := vault.OpenFile(".lock", os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	dir, err := vault.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	f, err := openNoFollow(dir, ".lock", os.O_WRONLY|os.O_CREATE)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	info, err := f.Stat()
+	if err == nil {
+		err = validateRegular(info, ".lock")
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
 	}
 	if err := secureFile(f, 0600); err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
+	if err := lockExclusive(f, timeout); err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
+}
+
+func lockExclusive(f *os.File, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			return f, nil
+			return nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			return nil, errors.Join(fmt.Errorf("lock vault: %w", err), f.Close())
+			return fmt.Errorf("lock %s: %w", f.Name(), err)
 		}
 		if !time.Now().Before(deadline) {
-			return nil, errors.Join(fmt.Errorf("another secstore operation is in progress (lock: %s)",
-				filepath.Join(vault.Name(), ".lock")), f.Close())
+			return fmt.Errorf("another secstore operation is in progress (lock: %s)", f.Name())
 		}
 		time.Sleep(min(50*time.Millisecond, time.Until(deadline)))
 	}
@@ -123,6 +200,37 @@ func validateRuntimeMount(mount *mountInfo, path string) error {
 		return fmt.Errorf("%s is not writable", path)
 	}
 	return nil
+}
+
+// A directory left behind by a reboot or a failed mount is harmless when
+// empty. Refuse to clean up or remove files on an unprotected filesystem.
+func checkRuntimeMount(root *os.Root) (bool, error) {
+	mounts, err := readMounts()
+	if err != nil {
+		return false, err
+	}
+	mount, err := runtimeMount(mounts, root.Name())
+	if err != nil {
+		return false, err
+	}
+	if mount == nil {
+		dir, err := root.Open(".")
+		if err != nil {
+			return false, err
+		}
+		_, err = dir.Readdirnames(1)
+		closeErr := dir.Close()
+		if errors.Is(err, io.EOF) {
+			return false, closeErr
+		}
+		if err != nil || closeErr != nil {
+			return false, errors.Join(err, closeErr)
+		}
+	}
+	if err := validateRuntimeMount(mount, root.Name()); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func ensureRuntime(c config, log io.Writer) (err error) {

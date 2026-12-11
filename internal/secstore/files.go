@@ -28,14 +28,6 @@ func privateDir(path string) (*os.Root, error) {
 	return root, nil
 }
 
-func checkPath(path string) error {
-	root, err := openPath(path, false)
-	if err != nil || root == nil {
-		return err
-	}
-	return root.Close()
-}
-
 func trustedOwner(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && (stat.Uid == 0 || int(stat.Uid) == os.Geteuid())
@@ -82,23 +74,9 @@ func openPath(path string, create bool) (*os.Root, error) {
 		if err != nil {
 			return nil, errors.Join(err, current.Close())
 		}
-		ancestor := i < len(parts)-1
-		if err := validateDirectory(info, ancestor); err != nil {
-			return nil, errors.Join(fmt.Errorf("%s: %w", filepath.Join(current.Name(), part), err), current.Close())
-		}
-		next, err := current.OpenRoot(part)
+		next, err := openDirectory(current, part, info, i < len(parts)-1)
 		if err != nil {
 			return nil, errors.Join(err, current.Close())
-		}
-		openedInfo, err := next.Stat(".")
-		if err == nil && !os.SameFile(info, openedInfo) {
-			err = errors.New("directory changed during path validation")
-		}
-		if err == nil {
-			err = validateDirectory(openedInfo, ancestor)
-		}
-		if err != nil {
-			return nil, errors.Join(err, next.Close(), current.Close())
 		}
 		if err := current.Close(); err != nil {
 			return nil, errors.Join(err, next.Close())
@@ -106,6 +84,27 @@ func openPath(path string, create bool) (*os.Root, error) {
 		current = next
 	}
 	return current, nil
+}
+
+func openDirectory(parent *os.Root, name string, info os.FileInfo, ancestor bool) (*os.Root, error) {
+	if err := validateDirectory(info, ancestor); err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(parent.Name(), name), err)
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := dir.Stat(".")
+	if err == nil && !os.SameFile(info, opened) {
+		err = errors.New("directory changed during path validation")
+	}
+	if err == nil {
+		err = validateDirectory(opened, ancestor)
+	}
+	if err != nil {
+		return nil, errors.Join(err, dir.Close())
+	}
+	return dir, nil
 }
 
 func validateTree(root *os.Root) error {
@@ -186,11 +185,11 @@ func regularFile(root *os.Root, path string) error {
 	return nil
 }
 
-func openRegular(root *os.Root, path string) (*os.File, error) {
-	if err := regularFile(root, path); err != nil {
-		return nil, err
+func validateRegular(info os.FileInfo, path string) error {
+	if !info.Mode().IsRegular() || !trustedOwner(info) || info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("not a trusted regular file: %s", path)
 	}
-	return root.Open(path)
+	return nil
 }
 
 func atomicWrite(root *os.Root, path string, mode os.FileMode, write func(io.Writer) error) (err error) {

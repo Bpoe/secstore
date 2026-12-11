@@ -25,7 +25,7 @@ secstore remove --name <name>
 secstore hydrate
 ```
 
-Existing environment variables and default paths remain unchanged. Remove `init` from the CLI, help, documentation and operational workflows; initialization is an internal detail of `add`.
+Use Go’s standard `flag.FlagSet` to parse flags for each command. Existing environment variables and default paths remain unchanged. Remove `init` from the CLI, help, documentation and operational workflows; initialization is an internal detail of `add`.
 
 ### add
 
@@ -41,9 +41,7 @@ Add or replace a secret in the encrypted vault.
 
 #### Interactive input
 
-When stdin is a terminal, prompt on stderr (`Enter secret:`), disable terminal echo, read a single line, submit on Enter, and exclude the terminating newline. Restore terminal settings on completion, error or interruption. Ctrl+C must cancel without creating or modifying a secret. Collect interactive input before acquiring the vault lock.
-
-Use `golang.org/x/term` for terminal detection and password input.
+When stdin is a terminal, prompt on stderr (`Enter secret:`). Use `golang.org/x/term` for terminal detection and `bufio.NewReader` with `ReadString('\n')` for input. Enter submits the line and the terminating newline is excluded. Keep the terminal's settings, including its echo and interrupt behavior. An input error or Ctrl+C at the prompt must leave the secret unchanged. Collect interactive input before acquiring the vault lock.
 
 #### Non-interactive input
 
@@ -109,16 +107,18 @@ The hydration service must be able to run on a newly installed machine before an
 
 Apply locking by operation rather than unconditionally during command execution.
 
-| Command | Locking | Creates vault | Prepares tmpfs |
+| Command | Vault lock | Creates vault | Prepares tmpfs |
 | --- | --- | --- | --- |
 | add | Exclusive | Yes | No |
 | get | None | No | No |
 | remove | Exclusive when vault exists | No | No |
 | hydrate | Exclusive when vault exists | No | When needed |
 
-Identity generation must occur under the exclusive vault lock. Once generated, the identity is immutable; never replace it automatically. The same lock coordinates initialization, additions, removal and hydration. Interactive input collection occurs outside the lock.
+Identity generation must occur under the exclusive vault lock. Once generated, the identity is immutable; never replace it automatically. The same vault lock coordinates initialization, additions, removal and hydration. Interactive input collection occurs outside the lock.
 
-Secret retrieval is lock-free because encrypted files are published via atomic replacement and the identity is immutable. Concurrent readers may see either the old or new secret; an already-open file remains readable after replacement or deletion. Readers racing with creation or removal may observe not found. Never return partial or unauthenticated plaintext. Hydration must not block readers through the vault lock. Existing filesystem and symlink protections must remain effective during concurrent access.
+Operations that modify an existing runtime tree also take an exclusive lock on the runtime directory itself. If a command finds runtime state before a vault exists, it rechecks for the vault under the runtime lock before deleting files. If a vault has appeared, the command releases the runtime lock, acquires the vault lock, and proceeds using the vault. When both locks are needed, acquire the vault lock first. Runtime cleanup must leave newly hydrated values consistent with the vault.
+
+Secret retrieval is lock-free because encrypted files are published via atomic replacement and the identity is immutable. Concurrent readers may see either the old or new secret; an already-open file remains readable after replacement or deletion. Readers racing with creation, removal or replacement of a secret directory may observe not found. Resolve each directory without following symlinks and keep it open while resolving the next component. A concurrently pruned or recreated directory is a normal lookup race. Never return partial or unauthenticated plaintext. Hydration must not block readers through the vault lock. Existing filesystem and symlink protections must remain effective during concurrent access.
 
 ## DSC integration
 
@@ -191,7 +191,7 @@ The runtime directory and tmpfs are optional for deployments exclusively using o
 
 - Preserve root-only access, vault ownership and permission requirements, name validation, and protections against traversal and symlinks.
 - Never emit plaintext before ciphertext authentication succeeds, include secret values in diagnostics, or regenerate a missing identity when encrypted secrets exist.
-- Do not echo interactive secrets, introduce persistent plaintext storage, introduce setuid or privilege escalation mechanisms, or pass secrets through command-line arguments.
+- Interactive input follows the terminal’s echo settings. Prefer stdin from a pipe or redirected file if the value must stay off the terminal. Do not introduce persistent plaintext storage, setuid, privilege escalation mechanisms, or secret values in command-line arguments.
 - On-demand retrieval exposes plaintext through stdout and process memory. Unlike the protected hydration tmpfs, ordinary process memory is not guaranteed to be non-swappable. Consumers are responsible for protecting the retrieved value.
 
 ## Packaging
@@ -222,8 +222,8 @@ Use synthetic secrets throughout.
 
 ### Interactive input
 
-- Use a pseudoterminal to verify Enter submits, input is not echoed and the terminating newline is excluded.
-- Verify cancellation preserves any existing secret and restores terminal settings; errors must also restore settings.
+- Use a pseudoterminal to verify Enter submits and the terminating newline is excluded.
+- Verify cancellation and input errors preserve any existing secret and terminal settings.
 - Verify piped and redirected input remains byte-for-byte unchanged.
 - Verify the vault lock is not held while waiting for interactive input.
 
@@ -249,6 +249,7 @@ Use synthetic secrets throughout.
 
 - Retrieve while the exclusive vault lock is held, from multiple processes, and during atomic replacement, removal/directory cleanup and hydration.
 - Add concurrently to a previously nonexistent vault.
+- Race runtime cleanup with first-time vault creation and verify the command reconciles against the newly created vault.
 - Readers receive complete authenticated values, not-found results or appropriate errors.
 
 ### DSC integration
@@ -287,7 +288,7 @@ No mount, hydration, service enablement or additional provisioning commands.
 sudo secstore add --name demo/password
 ```
 
-Securely prompt and complete on Enter.
+Prompt and complete on Enter using the terminal’s current settings.
 
 ### Docker Compose deployment
 

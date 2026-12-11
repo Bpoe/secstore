@@ -86,6 +86,24 @@ jobs:
       - name: Package archive and checksums
         run: bash packaging/archive.sh
 
+      - name: Test packaged CLI and DSC discovery
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          trap 'rm -rf -- "$stage"' EXIT
+          dpkg-deb -x dist/*.deb "$stage/package"
+          mkdir -p "$stage/dsc" "$stage/archive"
+          tar -xzf dist/*.tar.gz -C "$stage/archive"
+          cmp "$stage/package/usr/bin/secstore.dsc.extension.json" "$stage/archive"/*/bin/secstore.dsc.extension.json
+          curl --fail --silent --show-error --location \
+            https://github.com/PowerShell/DSC/releases/download/v3.4.0-preview.5/DSC-3.4.0-preview.5-x86_64-linux.tar.gz \
+            -o "$stage/dsc.tar.gz"
+          (cd "$stage" && printf '%s  %s\n' f85fa632c877f3967614af2c9e8562a9107b07dd124ff0f0566976b15feecad2 dsc.tar.gz | sha256sum --check)
+          tar -xzf "$stage/dsc.tar.gz" -C "$stage/dsc"
+          sudo python3 tests/cli.py "$stage/package/usr/bin/secstore"
+          sudo bash tests/dsc.sh "$stage/package/usr/bin" "$stage/dsc/dsc"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: secstore-linux-${{ matrix.arch }}

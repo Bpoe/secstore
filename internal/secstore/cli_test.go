@@ -26,23 +26,29 @@ func TestValidateName(t *testing.T) {
 
 func TestParseArgs(t *testing.T) {
 	for _, args := range [][]string{nil, {"help"}, {"--help"}, {"-h"}, {"add", "--help"}, {"hydrate", "-h"}} {
-		_, _, help, err := parseArgs(args)
+		_, _, _, help, err := parseArgs(args)
 		if err != nil || !help {
 			t.Fatalf("%v: help=%v err=%v", args, help, err)
 		}
 	}
-	for _, cmd := range []string{"add", "remove"} {
-		command, name, help, err := parseArgs([]string{cmd, "--name", "app/key"})
-		if command != cmd || name != "app/key" || help || err != nil {
-			t.Fatalf("unexpected parse: %q %q %v %v", command, name, help, err)
+	for _, cmd := range []string{"add", "get", "remove"} {
+		command, name, vault, help, err := parseArgs([]string{cmd, "--name", "app/key"})
+		if command != cmd || name != "app/key" || vault != "secstore" || help || err != nil {
+			t.Fatalf("unexpected parse: %q %q %v %v %v", command, name, vault, help, err)
+		}
+	}
+	for _, selected := range []string{"", "elsewhere"} {
+		command, name, vault, help, err := parseArgs([]string{"get", "-name=app/key", "--vault=" + selected})
+		if command != "get" || name != "app/key" || vault != selected || help || err != nil {
+			t.Fatalf("unexpected parse: %q %q %q %v %v", command, name, vault, help, err)
 		}
 	}
 	for _, args := range [][]string{
 		{"unknown"}, {"add"}, {"remove"}, {"add", "--name"}, {"add", "--name", ""},
 		{"add", "--name", "../x"}, {"add", "--value", "secret"}, {"hydrate", "ignored"},
-		{"init", "--name", "x"}, {"remove", "--name", "x", "extra"},
+		{"init"}, {"get", "--name", "x", "--vault"}, {"add", "--name", "x", "--vault", "elsewhere"}, {"remove", "--name", "x", "extra"},
 	} {
-		if _, _, _, err := parseArgs(args); err == nil {
+		if _, _, _, _, err := parseArgs(args); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
 	}
@@ -50,7 +56,7 @@ func TestParseArgs(t *testing.T) {
 
 func TestHelp(t *testing.T) {
 	var stderr bytes.Buffer
-	if err := Run([]string{"--help"}, strings.NewReader(""), &stderr); err != nil {
+	if err := Run([]string{"--help"}, strings.NewReader(""), &bytes.Buffer{}, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if stderr.String() != usage {

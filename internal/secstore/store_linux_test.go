@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -20,8 +21,9 @@ func testStore(t *testing.T) *store {
 	t.Helper()
 	base := privateTempDir(t)
 	return &store{
-		config: config{vaultDir: filepath.Join(base, "vault"), runDir: filepath.Join(base, "run"), runSize: "16M", fileMode: 0400},
-		log:    io.Discard,
+		config:       config{vaultDir: filepath.Join(base, "vault"), runDir: filepath.Join(base, "run"), runSize: "16M", fileMode: 0400},
+		log:          io.Discard,
+		checkRuntime: func(*os.Root) (bool, error) { return true, nil },
 		// Unit tests use only synthetic secrets. Real mounts are covered by
 		// TestRuntimeIntegration in a private Linux mount namespace.
 		prepareRuntime: func(c config, _ io.Writer) error {
@@ -79,21 +81,20 @@ func assertMode(t *testing.T, path string, want os.FileMode) {
 
 func TestStoreLifecycle(t *testing.T) {
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
+	execute(t, s, "add", "app/password", []byte("first"))
 	identityPath := filepath.Join(s.vaultDir, "identity.txt")
 	identity := readFile(t, identityPath)
-	execute(t, s, "init", "", nil)
-	if !bytes.Equal(identity, readFile(t, identityPath)) {
-		t.Fatal("init replaced the identity")
-	}
 	assertMode(t, s.vaultDir, 0700)
 	assertMode(t, filepath.Join(s.vaultDir, "secrets"), 0700)
 	assertMode(t, identityPath, 0600)
 	assertMode(t, filepath.Join(s.vaultDir, ".lock"), 0600)
-	assertMode(t, s.runDir, 0700)
+	assertMissing(t, s.runDir)
 
 	input := bytes.Repeat([]byte("synthetic-secret\x00\xff\n"), 10000)
 	execute(t, s, "add", "app/password", input)
+	if !bytes.Equal(identity, readFile(t, identityPath)) {
+		t.Fatal("add replaced the identity")
+	}
 	blobPath := filepath.Join(s.vaultDir, "secrets", "app", "password.age")
 	plainPath := filepath.Join(s.runDir, "app", "password")
 	ciphertext := readFile(t, blobPath)
@@ -160,7 +161,6 @@ func TestStoreLifecycle(t *testing.T) {
 
 func TestFailedAddPreservesBlob(t *testing.T) {
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
 	execute(t, s, "add", "key", []byte("original"))
 	path := filepath.Join(s.vaultDir, "secrets", "key.age")
 	before := readFile(t, path)
@@ -188,7 +188,6 @@ func TestFailedHydrationPreservesRuntime(t *testing.T) {
 	for _, failure := range []string{"truncated", "tampered", "wrong-identity", "invalid-name", "path-conflict"} {
 		t.Run(failure, func(t *testing.T) {
 			s := testStore(t)
-			execute(t, s, "init", "", nil)
 			execute(t, s, "add", "a", []byte("old-a"))
 			execute(t, s, "add", "z", []byte("old-z"))
 			execute(t, s, "hydrate", "", nil)
@@ -249,7 +248,6 @@ func TestFailedHydrationPreservesRuntime(t *testing.T) {
 
 func TestHydrationPrunesStaleFiles(t *testing.T) {
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
 	execute(t, s, "add", "keep", []byte("kept"))
 	execute(t, s, "add", "old/nested/key", []byte("stale"))
 	execute(t, s, "hydrate", "", nil)
@@ -279,12 +277,69 @@ func TestHydrationPrunesStaleFiles(t *testing.T) {
 	}
 }
 
-func TestRequireInitialized(t *testing.T) {
-	for _, command := range []string{"add", "remove", "hydrate"} {
+func TestMissingVaultAndRuntime(t *testing.T) {
+	s := testStore(t)
+	execute(t, s, "hydrate", "", nil)
+	execute(t, s, "remove", "app/key", nil)
+	assertMissing(t, s.vaultDir)
+	assertMissing(t, s.runDir)
+	if err := os.Mkdir(s.vaultDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	execute(t, s, "hydrate", "", nil)
+	execute(t, s, "remove", "app/key", nil)
+	assertMissing(t, filepath.Join(s.vaultDir, "identity.txt"))
+	assertMissing(t, filepath.Join(s.vaultDir, "secrets"))
+	assertMissing(t, s.runDir)
+}
+
+func TestRuntimeCleanupRacingWithFirstAdd(t *testing.T) {
+	for _, command := range []string{"hydrate", "remove"} {
 		t.Run(command, func(t *testing.T) {
 			s := testStore(t)
-			if err := s.execute(command, "key", strings.NewReader("synthetic")); err == nil {
-				t.Fatal("accepted uninitialized vault")
+			name := "app/key"
+			runtimeFile := filepath.Join(s.runDir, name)
+			if err := os.MkdirAll(filepath.Dir(runtimeFile), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(runtimeFile, []byte("stale synthetic secret"), 0400); err != nil {
+				t.Fatal(err)
+			}
+			started, resume := make(chan struct{}), make(chan struct{})
+			var unblock sync.Once
+			t.Cleanup(func() { unblock.Do(func() { close(resume) }) })
+			var checked sync.Once
+			s.checkRuntime = func(*os.Root) (bool, error) {
+				checked.Do(func() {
+					close(started)
+					<-resume
+				})
+				return true, nil
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.execute(command, name, nil) }()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("runtime operation exited early: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for runtime cleanup")
+			}
+			execute(t, s, "add", name, []byte("new synthetic secret"))
+			unblock.Do(func() { close(resume) })
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the operation to finish")
+			}
+			if command == "remove" {
+				assertMissing(t, runtimeFile)
+				assertMissing(t, filepath.Join(s.vaultDir, "secrets", name+".age"))
+			} else if got := string(readFile(t, runtimeFile)); got != "new synthetic secret" {
+				t.Fatal("hydration did not publish the newly added secret")
 			}
 		})
 	}
@@ -292,11 +347,7 @@ func TestRequireInitialized(t *testing.T) {
 
 func TestRemoveWithoutRuntime(t *testing.T) {
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
 	execute(t, s, "add", "app/key", []byte("synthetic"))
-	if err := os.Remove(s.runDir); err != nil {
-		t.Fatal(err)
-	}
 	execute(t, s, "remove", "app/key", nil)
 	assertMissing(t, s.runDir)
 	assertMissing(t, filepath.Join(s.vaultDir, "secrets", "app"))
@@ -304,12 +355,12 @@ func TestRemoveWithoutRuntime(t *testing.T) {
 
 func TestInvalidIdentityNotOverwritten(t *testing.T) {
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
+	execute(t, s, "add", "key", []byte("synthetic"))
 	path := filepath.Join(s.vaultDir, "identity.txt")
 	if err := os.WriteFile(path, []byte("invalid identity\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"init", "add", "hydrate"} {
+	for _, cmd := range []string{"remove", "add", "hydrate"} {
 		err := s.execute(cmd, "key", strings.NewReader("synthetic"))
 		if err == nil {
 			t.Fatalf("%s accepted invalid identity", cmd)
@@ -327,8 +378,8 @@ func TestSymlinksRejected(t *testing.T) {
 	for _, target := range []string{"identity", "blob", "blob-parent", "runtime-file", "runtime-parent", "vault", "runtime", "lock"} {
 		t.Run(target, func(t *testing.T) {
 			s := testStore(t)
-			execute(t, s, "init", "", nil)
 			execute(t, s, "add", "app/key", []byte("synthetic"))
+			execute(t, s, "hydrate", "", nil)
 			outside := t.TempDir()
 			outsideFile := filepath.Join(outside, "key")
 			if err := os.WriteFile(outsideFile, []byte("untouched"), 0600); err != nil {
@@ -349,16 +400,19 @@ func TestSymlinksRejected(t *testing.T) {
 				link, linkTarget = filepath.Join(s.vaultDir, "secrets", "linked"), outside
 				command, name = "add", "linked/key"
 			case "runtime-file":
-				if err := os.Mkdir(filepath.Join(s.runDir, "app"), 0700); err != nil {
+				if err := os.Remove(filepath.Join(s.runDir, "app", "key")); err != nil {
 					t.Fatal(err)
 				}
 				link = filepath.Join(s.runDir, "app", "key")
 			case "runtime-parent":
+				if err := os.RemoveAll(filepath.Join(s.runDir, "app")); err != nil {
+					t.Fatal(err)
+				}
 				link, linkTarget = filepath.Join(s.runDir, "app"), outside
 			case "vault":
 				s.vaultDir = filepath.Join(filepath.Dir(s.vaultDir), "linked")
 				link, linkTarget = s.vaultDir, outside
-				command = "init"
+				command, name = "add", "another"
 			case "runtime":
 				s.runDir = filepath.Join(filepath.Dir(s.runDir), "linked")
 				link, linkTarget = s.runDir, outside
@@ -512,7 +566,7 @@ func TestRootRequired(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("non-root behavior requires an unprivileged test process")
 	}
-	if err := Run([]string{"init"}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "root") {
+	if err := Run([]string{"hydrate"}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "root") {
 		t.Fatalf("root requirement not enforced: %v", err)
 	}
 }
@@ -523,7 +577,7 @@ func TestAgeCLICompatibility(t *testing.T) {
 		t.Skip("set SECSTORE_TEST_AGE to an age CLI binary for legacy interoperability tests")
 	}
 	s := testStore(t)
-	execute(t, s, "init", "", nil)
+	execute(t, s, "add", "key", nil)
 	keyFile := filepath.Join(s.vaultDir, "identity.txt")
 	identities, err := age.ParseIdentities(bytes.NewReader(readFile(t, keyFile)))
 	if err != nil {

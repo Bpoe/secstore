@@ -1,0 +1,14 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3/bundled/extension/manifest.json",
+  "type": "Poe/Secstore",
+  "version": "0.1.0",
+  "description": "Local age-encrypted secret provider",
+  "secret": {
+    "executable": "secstore",
+    "args": [
+      "get",
+      { "nameArg": "--name" },
+      { "vaultArg": "--vault" }
+    ]
+  }
+}

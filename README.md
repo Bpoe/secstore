@@ -1,17 +1,14 @@
 # secstore
 
-`secstore` is a small Linux secret store for Docker Compose hosts. It encrypts
-secrets on disk with age and hydrates them into a protected, non-swappable
-tmpfs. It ships as a single native executable; no Go or age installation is
-needed to run it.
+`secstore` is a local machine secret vault for Linux. It encrypts secrets on
+disk with age, retrieves them on demand for applications such as DSC, and can
+publish files to a protected, non-swappable tmpfs for Docker Compose. It ships
+as a native executable with no Go or age runtime dependency.
 
 ## Getting started
 
-Use a Linux host with tmpfs `noswap` support (upstream kernel 6.4+) and root
-mounting privileges.
-
 Download the `.deb` or `.rpm` package for your architecture from
-[GitHub Releases](https://github.com/Bpoe/secstore/releases), then install it:
+[GitHub Releases](https://github.com/Bpoe/secstore/releases), then install it.
 
 ```sh
 sudo apt install ./secstore_*.deb     # Debian / Ubuntu
@@ -19,37 +16,79 @@ sudo apt install ./secstore_*.deb     # Debian / Ubuntu
 sudo dnf install ./secstore-*.rpm     # Fedora / RHEL
 ```
 
-Initialize the store, add a secret through stdin, and hydrate it:
+Add a secret and retrieve it from the encrypted vault.
 
 ```sh
-sudo secstore init
-printf '%s' "$DB_PASSWORD" | sudo secstore add --name app/db_password
-sudo secstore hydrate
+sudo secstore add --name app/db_password
+sudo secstore get --name app/db_password
 ```
 
-The encrypted blob is stored at `/var/lib/secstore/secrets/app/db_password.age`.
-The runtime file is available at `/run/secrets-store/app/db_password`.
-
-Remove a secret with:
+The first `add` creates the vault and its age identity. At a terminal,
+`add` prompts on stderr and reads one line. Enter submits the value without
+the terminating newline. The terminal may echo input, and Ctrl+C cancels at
+the prompt. Pipes and redirected files are read to EOF and preserve every
+byte, including trailing newlines.
 
 ```sh
+printf '%s' "$DB_PASSWORD" | sudo secstore add --name app/db_password
+sudo secstore add --name app/db_password < secret.txt
 sudo secstore remove --name app/db_password
 ```
 
-To hydrate before Docker starts, enable the included systemd service:
+`get` authenticates the entire secret in memory and writes the original bytes
+to stdout without appending a newline. Missing secrets, a missing vault, and
+unrecognized logical vault names return empty output and success. Errors go to
+stderr. Protect the retrieved value as plaintext, including in process memory
+and anywhere stdout is sent.
+
+The removal of `init` is a breaking CLI change. Remove that command from
+provisioning scripts. Existing encrypted vaults work without migration.
+
+## DSC
+
+The package installs `secstore.dsc.extension.json` beside the executable in
+`/usr/bin`, where DSC can discover it on its normal search path. Use a DSC
+runtime that supports command-based secret extensions, such as
+[DSC 3.4.0-preview.5](https://github.com/PowerShell/DSC/releases/tag/v3.4.0-preview.5).
+Run DSC with root privileges so the extension can access the local vault.
+
+Use either of these expressions as a property value in a resource that accepts
+DSC secure values.
+
+```yaml
+password: "[secret('app/db_password')]"
+```
+
+```yaml
+password: "[secret('app/db_password', 'secstore')]"
+```
+
+Secstore reads the authoritative encrypted vault immediately after `add`.
+The DSC command protocol expects nonempty, single-line UTF-8 text. In
+3.4.0-preview.5, DSC trims trailing newline characters, rejects multiline
+results, and treats empty output as no result. It sends a secure string to the
+resource, or a secure object when the text is a JSON object. Secstore itself
+preserves arbitrary bytes. See the
+[DSC secret extension implementation](https://github.com/PowerShell/DSC/blob/v3.4.0-preview.5/lib/dsc-lib/src/extensions/secret.rs).
+
+## Docker Compose
+
+File-based consumption requires a Linux kernel with tmpfs `noswap` support
+(upstream 6.4+) and root mounting privileges. Add the secret, then enable the
+optional service to hydrate it now and before Docker starts.
 
 ```sh
+sudo secstore add --name app/db_password
 sudo systemctl daemon-reload
 sudo systemctl enable --now secstore-hydrate.service
 ```
 
-Packages do not automatically initialize the store or enable services.
-The service uses `0444` file permissions for unprivileged container users;
-root-owned `0700` host directories still restrict access.
+The service can run before the first secret is added. It uses `0444` file
+permissions for unprivileged container users, with root-owned `0700` host
+directories restricting access. Packages leave service enablement to the
+administrator.
 
-## Docker Compose
-
-Reference the hydrated host file as a Compose secret:
+Reference the hydrated host file as a Compose secret.
 
 ```yaml
 services:
@@ -69,7 +108,12 @@ file bind mounts.
 
 ## Configuration and design
 
-`secstore --help` lists the commands and environment overrides:
+`add` holds the exclusive vault lock while it initializes or writes the vault.
+`remove` and `hydrate` take that lock when a vault exists and lock the runtime
+directory while modifying existing runtime state. `get` reads directly from
+the vault without locking, even if a hydrated file exists.
+
+`secstore --help` lists the commands and environment overrides.
 
 ```sh
 SECSTORE_VAULT_DIR=/var/lib/secstore
@@ -87,8 +131,9 @@ script, systemd ordering, and troubleshooting.
 
 ## Development
 
-Requires Go 1.26 or newer. The only direct library dependency is
-[`filippo.io/age`](https://filippo.io/age); the rest uses the standard library.
+Requires Go 1.26 or newer. The implementation uses age for encryption and
+`golang.org/x/term` for terminal detection. The CLI uses Go’s standard flag
+parser and buffered terminal input.
 
 ```text
 cmd/secstore/          Executable entrypoint
@@ -97,11 +142,12 @@ packaging/            Native package definition and systemd unit
 doc/design.md         Design and operational details
 ```
 
-Build and install from source:
+Build and install from source. Install the systemd unit for file-based consumption.
 
 ```sh
 CGO_ENABLED=0 go build -trimpath -o secstore ./cmd/secstore
 sudo install -m 0755 secstore /usr/bin/secstore
+sudo install -m 0644 secstore.dsc.extension.json /usr/bin/secstore.dsc.extension.json
 sudo install -m 0644 packaging/systemd/secstore-hydrate.service /etc/systemd/system/secstore-hydrate.service
 ```
 
@@ -124,6 +170,15 @@ Optionally verify interoperability with an installed legacy age CLI:
 
 ```sh
 SECSTORE_TEST_AGE="$(command -v age)" go test -run '^TestAgeCLICompatibility$' ./internal/secstore
+```
+
+The amd64 CI job extracts the Debian package and runs the CLI and DSC
+integration tests with synthetic values. The same tests can run locally
+against an extracted package and a DSC 3.4.0-preview.5 binary.
+
+```sh
+sudo python3 tests/cli.py /path/to/package/usr/bin/secstore
+sudo bash tests/dsc.sh /path/to/package/usr/bin /path/to/dsc
 ```
 
 ### Build native packages
@@ -189,8 +244,9 @@ Each release includes:
   or `armv7hl` (ARMv7).
 - `SHA256SUMS` covering all downloadable archives and packages.
 
-Archives have a versioned root containing `bin/secstore`, the systemd unit
-under `packaging/systemd/`, the README, design document, and license. They do
+Archives have a versioned root containing the executable and DSC manifest in
+`bin/`, the systemd unit under `packaging/systemd/`, the README, design document,
+and license. They do
 not initialize a store or install/enable a service. Native packages remain the
 recommended installation method.
 

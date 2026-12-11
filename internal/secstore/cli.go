@@ -1,7 +1,9 @@
 package secstore
 
 import (
+	"bufio"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -9,11 +11,15 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"golang.org/x/term"
 )
 
+const defaultVaultDir = "/var/lib/secstore"
+
 const usage = `Usage:
-  secstore init
-  secstore add --name <name>        # reads plaintext from stdin
+  secstore add --name <name>        # prompts on a terminal or reads stdin to EOF
+  secstore get --name <name> [--vault <vault>]
   secstore remove --name <name>
   secstore hydrate
 
@@ -57,7 +63,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return fallback
 	}
 	c := config{
-		vaultDir: value("SECSTORE_VAULT_DIR", "/var/lib/secstore"),
+		vaultDir: value("SECSTORE_VAULT_DIR", defaultVaultDir),
 		runDir:   value("SECSTORE_RUN_DIR", "/run/secrets-store"),
 		runSize:  value("SECSTORE_RUN_SIZE", "16M"),
 	}
@@ -91,44 +97,48 @@ func within(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func parseArgs(args []string) (command, name string, help bool, err error) {
+func parseArgs(args []string) (command, name, vault string, help bool, err error) {
+	vault = "secstore"
 	if len(args) == 0 {
-		return "", "", true, nil
+		help = true
+		return
 	}
 	command = args[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
 	switch command {
 	case "-h", "--help", "help":
-		return "", "", true, nil
-	case "init", "hydrate", "add", "remove":
+		help = true
+		return
+	case "add", "get", "remove":
+		flags.StringVar(&name, "name", "", "secret name")
+	case "hydrate":
 	default:
-		return "", "", false, fmt.Errorf("unknown command: %s", command)
+		err = fmt.Errorf("unknown command: %s", command)
+		return
 	}
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "-h", "--help":
-			return command, "", true, nil
-		case "--name":
-			if command != "add" && command != "remove" {
-				return "", "", false, fmt.Errorf("unknown argument for %s: %s", command, args[i])
-			}
-			if i+1 == len(args) {
-				return "", "", false, errors.New("--name requires a value")
-			}
-			i++
-			name = args[i]
-		default:
-			return "", "", false, fmt.Errorf("unknown argument for %s: %s", command, args[i])
+	if command == "get" {
+		flags.StringVar(&vault, "vault", vault, "logical vault name")
+	}
+	if err = flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return command, name, vault, true, nil
 		}
+		return
 	}
-	if command == "add" || command == "remove" {
+	if flags.NArg() != 0 {
+		err = fmt.Errorf("unexpected argument for %s: %s", command, flags.Arg(0))
+		return
+	}
+	if command != "hydrate" {
 		err = validateName(name)
 	}
 	return
 }
 
 // Run executes a command using the supplied streams and process environment.
-func Run(args []string, stdin io.Reader, stderr io.Writer) error {
-	command, name, help, err := parseArgs(args)
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	command, name, vault, help, err := parseArgs(args)
 	if err != nil {
 		return err
 	}
@@ -139,10 +149,31 @@ func Run(args []string, stdin io.Reader, stderr io.Writer) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
+	if vault != "secstore" {
+		return nil
+	}
+	if command == "get" {
+		path := os.Getenv("SECSTORE_VAULT_DIR")
+		if path == "" {
+			path = defaultVaultDir
+		}
+		s := store{config: config{vaultDir: path}}
+		return s.get(name, stdout)
+	}
 	c, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
-	s := store{config: c, log: stderr, prepareRuntime: ensureRuntime}
+	if f, ok := stdin.(*os.File); command == "add" && ok && term.IsTerminal(int(f.Fd())) {
+		if _, err := fmt.Fprint(stderr, "Enter secret: "); err != nil {
+			return err
+		}
+		line, err := bufio.NewReader(f).ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("read terminal secret: %w", err)
+		}
+		stdin = strings.NewReader(strings.TrimSuffix(line, "\n"))
+	}
+	s := store{config: c, log: stderr, prepareRuntime: ensureRuntime, checkRuntime: checkRuntimeMount}
 	return s.execute(command, name, stdin)
 }
