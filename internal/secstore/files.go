@@ -28,14 +28,6 @@ func privateDir(path string) (*os.Root, error) {
 	return root, nil
 }
 
-func checkPath(path string) error {
-	root, err := openPath(path, false)
-	if err != nil || root == nil {
-		return err
-	}
-	return root.Close()
-}
-
 func trustedOwner(info os.FileInfo) bool {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	return ok && (stat.Uid == 0 || int(stat.Uid) == os.Geteuid())
@@ -198,45 +190,6 @@ func validateRegular(info os.FileInfo, path string) error {
 		return fmt.Errorf("not a trusted regular file: %s", path)
 	}
 	return nil
-}
-
-func openRegular(root *os.Root, path string) (*os.File, error) {
-	// Pin and check each parent before looking up the next component.
-	for _, part := range strings.Split(filepath.Dir(path), string(filepath.Separator)) {
-		if part == "." {
-			continue
-		}
-		info, err := root.Lstat(part)
-		if err != nil {
-			return nil, err
-		}
-		root, err = openDirectory(root, part, info, false)
-		if err != nil {
-			return nil, err
-		}
-		defer root.Close()
-	}
-	name := filepath.Base(path)
-	info, err := root.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateRegular(info, path); err != nil {
-		return nil, err
-	}
-	f, err := openNoFollow(root, name, os.O_RDONLY)
-	if err != nil {
-		return nil, err
-	}
-	// A replacement is valid even when it differs from the file seen by Lstat.
-	info, err = f.Stat()
-	if err == nil {
-		err = validateRegular(info, path)
-	}
-	if err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	return f, nil
 }
 
 func atomicWrite(root *os.Root, path string, mode os.FileMode, write func(io.Writer) error) (err error) {

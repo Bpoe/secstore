@@ -1,8 +1,9 @@
 package secstore
 
 import (
-	"bytes"
+	"bufio"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"golang.org/x/term"
 )
 
 const defaultVaultDir = "/var/lib/secstore"
@@ -94,42 +97,38 @@ func within(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func parseArgs(args []string) (command, name string, vault *string, help bool, err error) {
+func parseArgs(args []string) (command, name, vault string, help bool, err error) {
+	vault = "secstore"
 	if len(args) == 0 {
 		help = true
 		return
 	}
 	command = args[0]
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
 	switch command {
 	case "-h", "--help", "help":
 		help = true
 		return
-	case "hydrate", "add", "get", "remove":
+	case "add", "get", "remove":
+		flags.StringVar(&name, "name", "", "secret name")
+	case "hydrate":
 	default:
 		err = fmt.Errorf("unknown command: %s", command)
 		return
 	}
-	for i := 1; i < len(args); i++ {
-		flag := args[i]
-		switch {
-		case flag == "-h" || flag == "--help":
-			help = true
-			return
-		case flag == "--name" && command != "hydrate", flag == "--vault" && command == "get":
-			if i+1 == len(args) {
-				err = fmt.Errorf("%s requires a value", flag)
-				return
-			}
-			i++
-			if flag == "--name" {
-				name = args[i]
-			} else {
-				vault = &args[i]
-			}
-		default:
-			err = fmt.Errorf("unknown argument for %s: %s", command, flag)
-			return
+	if command == "get" {
+		flags.StringVar(&vault, "vault", vault, "logical vault name")
+	}
+	if err = flags.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return command, name, vault, true, nil
 		}
+		return
+	}
+	if flags.NArg() != 0 {
+		err = fmt.Errorf("unexpected argument for %s: %s", command, flags.Arg(0))
+		return
 	}
 	if command != "hydrate" {
 		err = validateName(name)
@@ -150,7 +149,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
-	if vault != nil && *vault != "secstore" {
+	if vault != "secstore" {
 		return nil
 	}
 	if command == "get" {
@@ -165,15 +164,15 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if command == "add" {
-		if f, ok := stdin.(*os.File); ok && isTerminal(f) {
-			secret, err := readSecret(f, stderr)
-			if err != nil {
-				return err
-			}
-			defer clear(secret)
-			stdin = bytes.NewReader(secret)
+	if f, ok := stdin.(*os.File); command == "add" && ok && term.IsTerminal(int(f.Fd())) {
+		if _, err := fmt.Fprint(stderr, "Enter secret: "); err != nil {
+			return err
 		}
+		line, err := bufio.NewReader(f).ReadString('\n')
+		if err != nil {
+			return fmt.Errorf("read terminal secret: %w", err)
+		}
+		stdin = strings.NewReader(strings.TrimSuffix(line, "\n"))
 	}
 	s := store{config: c, log: stderr, prepareRuntime: ensureRuntime, checkRuntime: checkRuntimeMount}
 	return s.execute(command, name, stdin)

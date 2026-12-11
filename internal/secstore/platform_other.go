@@ -19,10 +19,8 @@ func acquireLock(*os.Root, time.Duration) (*os.File, error) { return nil, errLin
 
 func ensureRuntime(config, io.Writer) error { return errLinuxOnly }
 
-func isTerminal(*os.File) bool { return false }
-
-func readSecret(*os.File, io.Writer) ([]byte, error) { return nil, errLinuxOnly }
-
 func checkRuntimeMount(*os.Root) (bool, error) { return false, errLinuxOnly }
 
-func openNoFollow(*os.Root, string, int) (*os.File, error) { return nil, errLinuxOnly }
+func openRegular(*os.Root, string) (*os.File, error) { return nil, errLinuxOnly }
+
+func lockExclusive(*os.File, time.Duration) error { return errLinuxOnly }

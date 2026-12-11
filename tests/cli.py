@@ -1,7 +1,6 @@
 """Exercise the packaged CLI with synthetic input, PTYs, and concurrent processes."""
 
 import concurrent.futures
-import errno
 import fcntl
 import os
 from pathlib import Path
@@ -57,7 +56,7 @@ def interactive(env, keys, success, lock_path=None):
                 while PROMPT not in transcript:
                     assert select.select([master], [], [], 5)[0], "missing prompt"
                     transcript.extend(os.read(master, 4096))
-                assert not termios.tcgetattr(slave)[3] & termios.ECHO
+                assert termios.tcgetattr(slave) == before, "terminal settings changed during prompt"
                 if lock_path is not None:
                     with lock_path.open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -65,14 +64,6 @@ def interactive(env, keys, success, lock_path=None):
                 assert child.communicate(timeout=5)[0] == b""
                 assert (child.returncode == 0) == success
                 assert termios.tcgetattr(slave) == before, "terminal settings changed"
-                while select.select([master], [], [], 0)[0]:
-                    try:
-                        transcript.extend(os.read(master, 4096))
-                    except OSError as err:
-                        if err.errno != errno.EIO:
-                            raise
-                        break
-                assert b"synthetic" not in transcript, "interactive input was echoed"
             finally:
                 if child.poll() is None:
                     child.kill()

@@ -24,9 +24,10 @@ sudo secstore get --name app/db_password
 ```
 
 The first `add` creates the vault and its age identity. At a terminal,
-`add` prompts on stderr and reads one line without echo. Enter submits the
-value without the terminating newline. Ctrl+C cancels. Pipes and redirected
-files are read to EOF and preserve every byte, including trailing newlines.
+`add` prompts on stderr and reads one line. Enter submits the value without
+the terminating newline. The terminal may echo input, and Ctrl+C cancels at
+the prompt. Pipes and redirected files are read to EOF and preserve every
+byte, including trailing newlines.
 
 ```sh
 printf '%s' "$DB_PASSWORD" | sudo secstore add --name app/db_password
@@ -108,8 +109,9 @@ file bind mounts.
 ## Configuration and design
 
 `add` holds the exclusive vault lock while it initializes or writes the vault.
-`remove` and `hydrate` take that lock when a vault exists. `get` runs without
-the lock and reads directly from the vault, even if a hydrated file exists.
+`remove` and `hydrate` take that lock when a vault exists and lock the runtime
+directory while modifying existing runtime state. `get` reads directly from
+the vault without locking, even if a hydrated file exists.
 
 `secstore --help` lists the commands and environment overrides.
 
@@ -130,7 +132,8 @@ script, systemd ordering, and troubleshooting.
 ## Development
 
 Requires Go 1.26 or newer. The implementation uses age for encryption and
-`golang.org/x/term` and `golang.org/x/sys` for terminal input.
+`golang.org/x/term` for terminal detection. The CLI uses Go’s standard flag
+parser and buffered terminal input.
 
 ```text
 cmd/secstore/          Executable entrypoint

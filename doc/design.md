@@ -33,10 +33,10 @@ factories, or dependency injection frameworks.
 The standard library provides configuration, streaming I/O, rooted filesystem
 access through `os.Root`, and Linux mount/flock system calls. The
 [`filippo.io/age`](https://filippo.io/age) library provides encryption and
-compatibility with existing vaults. Terminal input uses `golang.org/x/term`
-and `golang.org/x/sys`. No external age
-CLI, shell, mount utility, shared library, or language runtime is needed by
-the statically built executable.
+compatibility with existing vaults. The CLI uses `flag.FlagSet` for parsing,
+`golang.org/x/term` for terminal detection, and buffered standard input. The
+statically built executable has no dependency on an external age CLI, shell,
+mount utility, shared library, or language runtime.
 
 Hydration requires Linux tmpfs `noswap` support (upstream 6.4+, subject to
 distribution backports), `/proc`, and root mounting privileges (`CAP_SYS_ADMIN`).
@@ -57,10 +57,11 @@ reused. If encrypted secrets exist and the identity is missing, the operation
 fails. An invalid identity is preserved for recovery. The removal of `init`
 is a breaking CLI change. Existing vaults require no migration.
 
-For terminal input, `add` prompts on stderr, hides input, and accepts one line
-when Enter is pressed. Ctrl+C cancels before the operation can acquire the
-vault lock. For piped or redirected input, `add` streams exact bytes through
-EOF into age encryption. It atomically replaces the encrypted blob. Run
+For terminal input, `add` prompts on stderr and accepts one line when Enter
+is pressed, excluding the terminating newline. The terminal may echo input.
+Ctrl+C cancels at the prompt before the operation can acquire the vault lock.
+For piped or redirected input, `add` streams exact bytes through EOF into age
+encryption. It atomically replaces the encrypted blob. Run
 `hydrate` to publish changes to the runtime files.
 
 ```sh
@@ -143,9 +144,18 @@ sudo env SECSTORE_FILE_MODE=0444 secstore hydrate
 `add` holds the exclusive `.lock` while initializing and writing the vault.
 `remove` and `hydrate` use the same lock when the vault exists. The timeout is
 30 seconds. Interactive input is collected before locking.
+
+When changing existing runtime files, `remove` and `hydrate` also lock the
+runtime directory itself. They take the vault lock first when both are needed.
+If runtime state survives without a vault, cleanup rechecks for a vault under
+the runtime lock. When a vault has appeared, the command releases the runtime
+lock and proceeds under the vault lock using the current encrypted state.
+
 `get` reads without locking or creating any files or directories. Atomic
 replacement and a stable identity let readers get a complete old or new
-value. A lookup racing with removal or first publication can return no result.
+value. A lookup racing with removal, directory replacement, or first
+publication can return no result. Each opened parent directory stays open
+while the lookup continues, and symlinks are rejected.
 Use the same vault path for processes sharing a runtime directory. Do not
 modify either tree or its mounts outside Secstore while it is running.
 

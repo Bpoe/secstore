@@ -33,8 +33,14 @@ func TestParseArgs(t *testing.T) {
 	}
 	for _, cmd := range []string{"add", "get", "remove"} {
 		command, name, vault, help, err := parseArgs([]string{cmd, "--name", "app/key"})
-		if command != cmd || name != "app/key" || vault != nil || help || err != nil {
+		if command != cmd || name != "app/key" || vault != "secstore" || help || err != nil {
 			t.Fatalf("unexpected parse: %q %q %v %v %v", command, name, vault, help, err)
+		}
+	}
+	for _, selected := range []string{"", "elsewhere"} {
+		command, name, vault, help, err := parseArgs([]string{"get", "-name=app/key", "--vault=" + selected})
+		if command != "get" || name != "app/key" || vault != selected || help || err != nil {
+			t.Fatalf("unexpected parse: %q %q %q %v %v", command, name, vault, help, err)
 		}
 	}
 	for _, args := range [][]string{

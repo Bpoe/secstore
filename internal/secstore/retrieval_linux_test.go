@@ -171,9 +171,10 @@ func TestConcurrentRetrievalAndUpdates(t *testing.T) {
 		})
 	}
 	defer readers.Wait()
-	for range 8 {
+	for range 20 {
 		execute(t, s, "add", name, second)
 		execute(t, s, "remove", name, nil)
+		assertMissing(t, filepath.Join(s.vaultDir, "secrets", "app"))
 		execute(t, s, "add", name, first)
 	}
 }

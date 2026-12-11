@@ -43,19 +43,42 @@ func (s *store) execute(command, name string, stdin io.Reader) (err error) {
 	if err != nil {
 		return fmt.Errorf("open vault: %w", err)
 	}
-	if vault != nil {
-		defer func() { err = errors.Join(err, vault.Close()) }()
-		lock, err := acquireLock(vault, 30*time.Second)
-		if err != nil {
+	if vault == nil {
+		// Cleanup still applies to a surviving tmpfs. Recheck for a vault
+		// under the runtime lock before deciding what should be removed.
+		runtime, runtimeLock, err := s.existingRuntime()
+		if err != nil || runtime == nil {
 			return err
 		}
-		defer func() { err = errors.Join(err, lock.Close()) }()
-		if err := validateTree(vault); err != nil {
+		vault, err = openPath(s.vaultDir, false)
+		if err == nil && vault == nil {
+			switch command {
+			case "remove":
+				err = removeRuntimeSecret(runtime, filepath.FromSlash(name))
+			case "hydrate":
+				err = cleanRuntime(runtime, "", nil)
+			}
+		}
+		if err = errors.Join(err, runtime.Close(), runtimeLock.Close()); err != nil || vault == nil {
+			if vault != nil {
+				err = errors.Join(err, vault.Close())
+			}
 			return err
 		}
-		if err := securePath(vault, ".", 0700); err != nil {
-			return err
-		}
+		// Release the runtime lock before taking the vault lock. Operations
+		// with a vault always acquire the vault lock first.
+	}
+	defer func() { err = errors.Join(err, vault.Close()) }()
+	lock, err := acquireLock(vault, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	if err := validateTree(vault); err != nil {
+		return err
+	}
+	if err := securePath(vault, ".", 0700); err != nil {
+		return err
 	}
 	switch command {
 	case "add":
@@ -88,9 +111,6 @@ func (s *store) execute(command, name string, stdin io.Reader) (err error) {
 }
 
 func vaultIdentity(vault *os.Root) (*age.X25519Identity, error) {
-	if vault == nil {
-		return nil, nil
-	}
 	identity, err := readIdentity(vault)
 	if !errors.Is(err, fs.ErrNotExist) {
 		return identity, err
@@ -211,62 +231,79 @@ func (s *store) get(name string, stdout io.Writer) (err error) {
 	return err
 }
 
-func (s *store) existingRuntime() (*os.Root, error) {
+func (s *store) existingRuntime() (*os.Root, *os.File, error) {
 	runtime, err := openPath(s.runDir, false)
 	if err != nil || runtime == nil {
-		return nil, err
+		return nil, nil, err
+	}
+	lock, err := runtime.Open(".")
+	if err != nil {
+		return nil, nil, errors.Join(err, runtime.Close())
+	}
+	if err := lockExclusive(lock, 30*time.Second); err != nil {
+		return nil, nil, errors.Join(err, runtime.Close(), lock.Close())
 	}
 	mounted, err := s.checkRuntime(runtime)
 	if err == nil && mounted {
-		err = validateTree(runtime)
+		var locked, current os.FileInfo
+		locked, err = lock.Stat()
 		if err == nil {
-			return runtime, nil
+			current, err = os.Stat(s.runDir)
 		}
+		if err == nil && os.SameFile(locked, current) {
+			err = validateTree(runtime)
+			if err == nil {
+				return runtime, lock, nil
+			}
+		}
+		// The directory can have been covered by the first hydration mount.
+		// Only operate when the locked directory is the mounted one.
 	}
-	return nil, errors.Join(err, runtime.Close())
+	return nil, nil, errors.Join(err, runtime.Close(), lock.Close())
 }
 
 func (s *store) remove(vault *os.Root, name string) (err error) {
-	runtime, err := s.existingRuntime()
+	runtime, runtimeLock, err := s.existingRuntime()
 	if err != nil {
 		return err
 	}
 	if runtime != nil {
-		defer func() { err = errors.Join(err, runtime.Close()) }()
+		defer func() { err = errors.Join(err, runtime.Close(), runtimeLock.Close()) }()
 	}
 	path := filepath.FromSlash(name)
-	if vault != nil {
-		var secrets *os.Root
-		secrets, err = vault.OpenRoot("secrets")
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+	secrets, err := vault.OpenRoot("secrets")
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if secrets != nil {
+		defer func() { err = errors.Join(err, secrets.Close()) }()
+		if err := removeFile(secrets, path+".age"); err != nil {
+			return fmt.Errorf("remove encrypted secret %q: %w", name, err)
 		}
-		if secrets != nil {
-			defer func() { err = errors.Join(err, secrets.Close()) }()
-			if err := removeFile(secrets, path+".age"); err != nil {
-				return fmt.Errorf("remove encrypted secret %q: %w", name, err)
-			}
-			if err := pruneParents(secrets, filepath.Dir(path)); err != nil {
-				return fmt.Errorf("prune encrypted secret directories for %q: %w", name, err)
-			}
+		if err := pruneParents(secrets, filepath.Dir(path)); err != nil {
+			return fmt.Errorf("prune encrypted secret directories for %q: %w", name, err)
 		}
 	}
 	if runtime != nil {
-		if err := removeFile(runtime, path); err != nil {
-			return fmt.Errorf("remove runtime secret %q: %w", filepath.Join(s.runDir, path), err)
-		}
-		if err := pruneParents(runtime, filepath.Dir(path)); err != nil {
-			return fmt.Errorf("prune runtime directories under %q: %w", s.runDir, err)
+		if err := removeRuntimeSecret(runtime, path); err != nil {
+			return err
 		}
 	}
 	s.info("removed %s", name)
 	return nil
 }
 
-func blobNames(vault *os.Root) ([]string, error) {
-	if vault == nil {
-		return nil, nil
+func removeRuntimeSecret(runtime *os.Root, path string) error {
+	if err := removeFile(runtime, path); err != nil {
+		return fmt.Errorf("remove runtime secret %q: %w", filepath.Join(runtime.Name(), path), err)
 	}
+	if err := pruneParents(runtime, filepath.Dir(path)); err != nil {
+		return fmt.Errorf("prune runtime directories under %q: %w", runtime.Name(), err)
+	}
+	return nil
+}
+
+func blobNames(vault *os.Root) ([]string, error) {
 	info, err := vault.Lstat("secrets")
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -336,31 +373,36 @@ func (s *store) hydrate(vault *os.Root) (err error) {
 	if err != nil {
 		return fmt.Errorf("scan encrypted secrets: %w", err)
 	}
-	var identity *age.X25519Identity
-	if vault != nil {
-		identity, err = readIdentity(vault)
-		if err != nil && !(len(names) == 0 && errors.Is(err, fs.ErrNotExist)) {
-			return err
-		}
-	}
-	if len(names) == 0 {
-		runtime, err := s.existingRuntime()
-		if err != nil || runtime == nil {
-			return err
-		}
-		return errors.Join(cleanRuntime(runtime, "", nil), runtime.Close())
-	}
-	if err := s.prepareRuntime(s.config, s.log); err != nil {
+	identity, err := readIdentity(vault)
+	if err != nil && !(len(names) == 0 && errors.Is(err, fs.ErrNotExist)) {
 		return err
 	}
-	runtime, err := s.existingRuntime()
+	runtime, runtimeLock, err := s.existingRuntime()
 	if err != nil {
 		return err
 	}
 	if runtime == nil {
-		return errors.New("prepared runtime directory is unavailable")
+		if len(names) == 0 {
+			return nil
+		}
+		if err := s.prepareRuntime(s.config, s.log); err != nil {
+			return err
+		}
+		runtime, runtimeLock, err = s.existingRuntime()
+		if err != nil {
+			return err
+		}
+		if runtime == nil {
+			return errors.New("prepared runtime directory is unavailable")
+		}
 	}
-	defer func() { err = errors.Join(err, runtime.Close()) }()
+	defer func() { err = errors.Join(err, runtime.Close(), runtimeLock.Close()) }()
+	if len(names) == 0 {
+		return cleanRuntime(runtime, "", nil)
+	}
+	if err := securePath(runtime, ".", 0700); err != nil {
+		return err
+	}
 	stage := ".hydrate." + rand.Text()
 	if err := runtime.Mkdir(stage, 0700); err != nil {
 		return fmt.Errorf("create hydration staging directory in %q: %w", s.runDir, err)

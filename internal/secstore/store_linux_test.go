@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -290,6 +291,58 @@ func TestMissingVaultAndRuntime(t *testing.T) {
 	assertMissing(t, filepath.Join(s.vaultDir, "identity.txt"))
 	assertMissing(t, filepath.Join(s.vaultDir, "secrets"))
 	assertMissing(t, s.runDir)
+}
+
+func TestRuntimeCleanupRacingWithFirstAdd(t *testing.T) {
+	for _, command := range []string{"hydrate", "remove"} {
+		t.Run(command, func(t *testing.T) {
+			s := testStore(t)
+			name := "app/key"
+			runtimeFile := filepath.Join(s.runDir, name)
+			if err := os.MkdirAll(filepath.Dir(runtimeFile), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(runtimeFile, []byte("stale synthetic secret"), 0400); err != nil {
+				t.Fatal(err)
+			}
+			started, resume := make(chan struct{}), make(chan struct{})
+			var unblock sync.Once
+			t.Cleanup(func() { unblock.Do(func() { close(resume) }) })
+			var checked sync.Once
+			s.checkRuntime = func(*os.Root) (bool, error) {
+				checked.Do(func() {
+					close(started)
+					<-resume
+				})
+				return true, nil
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.execute(command, name, nil) }()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("runtime operation exited early: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for runtime cleanup")
+			}
+			execute(t, s, "add", name, []byte("new synthetic secret"))
+			unblock.Do(func() { close(resume) })
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the operation to finish")
+			}
+			if command == "remove" {
+				assertMissing(t, runtimeFile)
+				assertMissing(t, filepath.Join(s.vaultDir, "secrets", name+".age"))
+			} else if got := string(readFile(t, runtimeFile)); got != "new synthetic secret" {
+				t.Fatal("hydration did not publish the newly added secret")
+			}
+		})
+	}
 }
 
 func TestRemoveWithoutRuntime(t *testing.T) {
