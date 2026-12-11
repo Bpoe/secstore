@@ -1,6 +1,7 @@
 package secstore
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -11,9 +12,11 @@ import (
 	"strings"
 )
 
+const defaultVaultDir = "/var/lib/secstore"
+
 const usage = `Usage:
-  secstore init
-  secstore add --name <name>        # reads plaintext from stdin
+  secstore add --name <name>        # prompts on a terminal or reads stdin to EOF
+  secstore get --name <name> [--vault <vault>]
   secstore remove --name <name>
   secstore hydrate
 
@@ -57,7 +60,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		return fallback
 	}
 	c := config{
-		vaultDir: value("SECSTORE_VAULT_DIR", "/var/lib/secstore"),
+		vaultDir: value("SECSTORE_VAULT_DIR", defaultVaultDir),
 		runDir:   value("SECSTORE_RUN_DIR", "/run/secrets-store"),
 		runSize:  value("SECSTORE_RUN_SIZE", "16M"),
 	}
@@ -91,44 +94,52 @@ func within(parent, child string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func parseArgs(args []string) (command, name string, help bool, err error) {
+func parseArgs(args []string) (command, name string, vault *string, help bool, err error) {
 	if len(args) == 0 {
-		return "", "", true, nil
+		help = true
+		return
 	}
 	command = args[0]
 	switch command {
 	case "-h", "--help", "help":
-		return "", "", true, nil
-	case "init", "hydrate", "add", "remove":
+		help = true
+		return
+	case "hydrate", "add", "get", "remove":
 	default:
-		return "", "", false, fmt.Errorf("unknown command: %s", command)
+		err = fmt.Errorf("unknown command: %s", command)
+		return
 	}
 	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "-h", "--help":
-			return command, "", true, nil
-		case "--name":
-			if command != "add" && command != "remove" {
-				return "", "", false, fmt.Errorf("unknown argument for %s: %s", command, args[i])
-			}
+		flag := args[i]
+		switch {
+		case flag == "-h" || flag == "--help":
+			help = true
+			return
+		case flag == "--name" && command != "hydrate", flag == "--vault" && command == "get":
 			if i+1 == len(args) {
-				return "", "", false, errors.New("--name requires a value")
+				err = fmt.Errorf("%s requires a value", flag)
+				return
 			}
 			i++
-			name = args[i]
+			if flag == "--name" {
+				name = args[i]
+			} else {
+				vault = &args[i]
+			}
 		default:
-			return "", "", false, fmt.Errorf("unknown argument for %s: %s", command, args[i])
+			err = fmt.Errorf("unknown argument for %s: %s", command, flag)
+			return
 		}
 	}
-	if command == "add" || command == "remove" {
+	if command != "hydrate" {
 		err = validateName(name)
 	}
 	return
 }
 
 // Run executes a command using the supplied streams and process environment.
-func Run(args []string, stdin io.Reader, stderr io.Writer) error {
-	command, name, help, err := parseArgs(args)
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	command, name, vault, help, err := parseArgs(args)
 	if err != nil {
 		return err
 	}
@@ -139,10 +150,31 @@ func Run(args []string, stdin io.Reader, stderr io.Writer) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
+	if vault != nil && *vault != "secstore" {
+		return nil
+	}
+	if command == "get" {
+		path := os.Getenv("SECSTORE_VAULT_DIR")
+		if path == "" {
+			path = defaultVaultDir
+		}
+		s := store{config: config{vaultDir: path}}
+		return s.get(name, stdout)
+	}
 	c, err := loadConfig(os.Getenv)
 	if err != nil {
 		return err
 	}
-	s := store{config: c, log: stderr, prepareRuntime: ensureRuntime}
+	if command == "add" {
+		if f, ok := stdin.(*os.File); ok && isTerminal(f) {
+			secret, err := readSecret(f, stderr)
+			if err != nil {
+				return err
+			}
+			defer clear(secret)
+			stdin = bytes.NewReader(secret)
+		}
+	}
+	s := store{config: c, log: stderr, prepareRuntime: ensureRuntime, checkRuntime: checkRuntimeMount}
 	return s.execute(command, name, stdin)
 }

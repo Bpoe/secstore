@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func requireRoot() error {
@@ -32,13 +34,34 @@ func secureFile(f *os.File, mode os.FileMode) error {
 	return f.Chmod(mode)
 }
 
+// os.Root confines traversal but can follow symlinks inside the root.
+func openNoFollow(root *os.Root, name string, flags int) (*os.File, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	fd, err := unix.Openat(int(dir.Fd()), name, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(root.Name(), name)), nil
+}
+
 func acquireLock(vault *os.Root, timeout time.Duration) (*os.File, error) {
 	if err := regularFile(vault, ".lock"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	f, err := vault.OpenFile(".lock", os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	f, err := openNoFollow(vault, ".lock", os.O_WRONLY|os.O_CREATE)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	info, err := f.Stat()
+	if err == nil {
+		err = validateRegular(info, ".lock")
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
 	}
 	if err := secureFile(f, 0600); err != nil {
 		return nil, errors.Join(err, f.Close())
@@ -123,6 +146,37 @@ func validateRuntimeMount(mount *mountInfo, path string) error {
 		return fmt.Errorf("%s is not writable", path)
 	}
 	return nil
+}
+
+// A directory left behind by a reboot or a failed mount is harmless when
+// empty. Refuse to clean up or remove files on an unprotected filesystem.
+func checkRuntimeMount(root *os.Root) (bool, error) {
+	mounts, err := readMounts()
+	if err != nil {
+		return false, err
+	}
+	mount, err := runtimeMount(mounts, root.Name())
+	if err != nil {
+		return false, err
+	}
+	if mount == nil {
+		dir, err := root.Open(".")
+		if err != nil {
+			return false, err
+		}
+		_, err = dir.Readdirnames(1)
+		closeErr := dir.Close()
+		if errors.Is(err, io.EOF) {
+			return false, closeErr
+		}
+		if err != nil || closeErr != nil {
+			return false, errors.Join(err, closeErr)
+		}
+	}
+	if err := validateRuntimeMount(mount, root.Name()); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func ensureRuntime(c config, log io.Writer) (err error) {

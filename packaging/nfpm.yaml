@@ -3,7 +3,7 @@ arch: ${SECSTORE_ARCH}
 platform: linux
 version: ${SECSTORE_VERSION}
 maintainer: Brandon Poe <Bpoe@users.noreply.github.com>
-description: Local age-encrypted secret store with non-swappable tmpfs hydration.
+description: Local age-encrypted secret store with DSC retrieval and optional non-swappable tmpfs hydration.
 homepage: https://github.com/Bpoe/secstore
 license: MIT
 section: utils
@@ -14,6 +14,12 @@ contents:
     dst: /usr/bin/secstore
     file_info:
       mode: 0755
+      owner: root
+      group: root
+  - src: secstore.dsc.extension.json
+    dst: /usr/bin/secstore.dsc.extension.json
+    file_info:
+      mode: 0644
       owner: root
       group: root
   - src: packaging/systemd/secstore-hydrate.service

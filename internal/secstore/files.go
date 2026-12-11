@@ -82,23 +82,9 @@ func openPath(path string, create bool) (*os.Root, error) {
 		if err != nil {
 			return nil, errors.Join(err, current.Close())
 		}
-		ancestor := i < len(parts)-1
-		if err := validateDirectory(info, ancestor); err != nil {
-			return nil, errors.Join(fmt.Errorf("%s: %w", filepath.Join(current.Name(), part), err), current.Close())
-		}
-		next, err := current.OpenRoot(part)
+		next, err := openDirectory(current, part, info, i < len(parts)-1)
 		if err != nil {
 			return nil, errors.Join(err, current.Close())
-		}
-		openedInfo, err := next.Stat(".")
-		if err == nil && !os.SameFile(info, openedInfo) {
-			err = errors.New("directory changed during path validation")
-		}
-		if err == nil {
-			err = validateDirectory(openedInfo, ancestor)
-		}
-		if err != nil {
-			return nil, errors.Join(err, next.Close(), current.Close())
 		}
 		if err := current.Close(); err != nil {
 			return nil, errors.Join(err, next.Close())
@@ -106,6 +92,27 @@ func openPath(path string, create bool) (*os.Root, error) {
 		current = next
 	}
 	return current, nil
+}
+
+func openDirectory(parent *os.Root, name string, info os.FileInfo, ancestor bool) (*os.Root, error) {
+	if err := validateDirectory(info, ancestor); err != nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(parent.Name(), name), err)
+	}
+	dir, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := dir.Stat(".")
+	if err == nil && !os.SameFile(info, opened) {
+		err = errors.New("directory changed during path validation")
+	}
+	if err == nil {
+		err = validateDirectory(opened, ancestor)
+	}
+	if err != nil {
+		return nil, errors.Join(err, dir.Close())
+	}
+	return dir, nil
 }
 
 func validateTree(root *os.Root) error {
@@ -186,11 +193,50 @@ func regularFile(root *os.Root, path string) error {
 	return nil
 }
 
+func validateRegular(info os.FileInfo, path string) error {
+	if !info.Mode().IsRegular() || !trustedOwner(info) || info.Mode().Perm()&0022 != 0 {
+		return fmt.Errorf("not a trusted regular file: %s", path)
+	}
+	return nil
+}
+
 func openRegular(root *os.Root, path string) (*os.File, error) {
-	if err := regularFile(root, path); err != nil {
+	// Pin and check each parent before looking up the next component.
+	for _, part := range strings.Split(filepath.Dir(path), string(filepath.Separator)) {
+		if part == "." {
+			continue
+		}
+		info, err := root.Lstat(part)
+		if err != nil {
+			return nil, err
+		}
+		root, err = openDirectory(root, part, info, false)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+	}
+	name := filepath.Base(path)
+	info, err := root.Lstat(name)
+	if err != nil {
 		return nil, err
 	}
-	return root.Open(path)
+	if err := validateRegular(info, path); err != nil {
+		return nil, err
+	}
+	f, err := openNoFollow(root, name, os.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	// A replacement is valid even when it differs from the file seen by Lstat.
+	info, err = f.Stat()
+	if err == nil {
+		err = validateRegular(info, path)
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }
 
 func atomicWrite(root *os.Root, path string, mode os.FileMode, write func(io.Writer) error) (err error) {
